@@ -1,6 +1,6 @@
 from fastmcp import FastMCP
 
-mcp = FastMCP("greet")
+mcp = FastMCP("stock_price")
 
 """Yahoo Finance Stock Tool -- prices, performance and indicators for one or more tickers.
 
