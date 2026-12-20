@@ -1,10 +1,15 @@
 """MCP server: Yahoo Finance stock prices, performance and technical indicators.
 
-Exposes one MCP tool, ``yfinance_stock_tool``, through FastMCP. It uses the free
-Yahoo Finance data behind the ``yfinance`` library, so it needs no API key.
-Yahoo's data is unofficial and may be delayed by around 15 minutes.
+Exposes two MCP tools through FastMCP. They use the free Yahoo Finance data
+behind the ``yfinance`` library, so no API key is needed. Yahoo's data is
+unofficial and may be delayed by around 15 minutes.
 
-For each ticker the tool downloads the full daily price history once and works out:
+* ``yfinance_stock_tool``       -- prices, performance and indicators (below)
+* ``calculate_volatility_tool`` -- historical volatility, downside and Parkinson
+  volatility, beta, the current volatility regime, and portfolio volatility with
+  a correlation matrix
+
+For each ticker ``yfinance_stock_tool`` downloads the full daily price history once and works out:
 
 * ``latest``       -- the most recent trading session: OHLCV and change vs the previous close
 * ``windows``      -- performance stats for 1d / 5d / 30d / 60d / 90d / 1y / max
@@ -13,7 +18,7 @@ For each ticker the tool downloads the full daily price history once and works o
 * ``fundamentals`` -- optional company and valuation data (market cap, P/E, dividend yield, ...)
 * ``rows``         -- optional raw daily OHLCV rows for each requested window
 
-Run it as a stdio MCP server with::
+Run it as an HTTP MCP server on port 8000 (endpoint ``/mcp``) with::
 
     python mcp_stock_tool.py
 """
@@ -537,6 +542,337 @@ def yfinance_stock_tool(
         return json.dumps({"error": f"Unexpected error: {e}"})
 
 
+# --- Volatility tool ---
+
+# Volatility needs several returns, so the 1-session window is not offered by default.
+DEFAULT_VOL_WINDOWS = ["30d", "90d", "1y"]
+EWMA_LAMBDA = 0.94         # RiskMetrics decay factor for the EWMA volatility estimate
+ROLLING_VOL_SESSIONS = 21  # about one trading month, for the rolling-volatility percentile
+PERCENTILE_LOOKBACK_YEARS = 5
+
+
+def _periods_per_year(df) -> float:
+    """Trading sessions per year observed in the data's last 365 days.
+
+    About 252 for stocks, 365 for crypto and about 260 for FX, so annualisation
+    suits each asset without needing a slow info lookup.
+    """
+    last_year = df[df.index >= df.index[-1] - timedelta(days=365)]
+    n = len(last_year) - 1
+    return float(min(max(n, 200), 366)) if n > 0 else 252.0
+
+
+def _log_returns(close):
+    """Daily log returns, dropping the first (undefined) value."""
+    import numpy as np
+    return np.log(close / close.shift(1)).dropna()
+
+
+def _to_dates(index):
+    """Turn exchange timestamps into plain, timezone-free dates.
+
+    Tickers on different exchanges (and the benchmark) can then be lined up by
+    date. Wrapping in DatetimeIndex also tells type checkers that
+    ``normalize`` and ``tz_localize`` exist.
+    """
+    import pandas as pd
+    idx = pd.DatetimeIndex(index).normalize()
+    return idx.tz_localize(None) if idx.tz is not None else idx
+
+
+def _log_returns_frame(closes):
+    """Daily log returns for every column of a DataFrame of aligned closes."""
+    import numpy as np
+    return np.log(closes / closes.shift(1)).dropna()
+
+
+def _vol_window_stats(win, ppy: float, bench_close=None) -> dict:
+    """Volatility statistics for one window slice from ``_slice_window``.
+
+    ``bench_close`` is the benchmark's daily close series, used for beta and correlation.
+    """
+    import numpy as np
+
+    rets = _log_returns(win["Close"])
+    n = len(rets)
+    if n < 2:
+        return {"error": f"need at least 2 daily returns, window has {n}"}
+    ann = math.sqrt(ppy)
+    daily = float(rets.std())
+    # Downside deviation: only negative returns count, measured from zero.
+    downside = float(np.sqrt((np.minimum(rets, 0) ** 2).mean()))
+    # Parkinson: uses each session's high/low range, so it catches intraday swings.
+    body = win.iloc[1:]
+    hl = np.log(body["High"] / body["Low"]).replace([np.inf, -np.inf], np.nan).dropna()
+    parkinson = float(np.sqrt((hl ** 2).mean() / (4 * math.log(2)))) if len(hl) else None
+
+    out = {
+        "start_date": _date(win.index[0]),
+        "end_date": _date(win.index[-1]),
+        "returns": n,
+        "daily_volatility_pct": _clean(daily * 100),
+        "annualized_volatility_pct": _clean(daily * ann * 100),
+        "downside_volatility_pct": _clean(downside * ann * 100),
+        "parkinson_volatility_pct": _clean(parkinson * ann * 100) if parkinson else None,
+        "mean_daily_return_pct": _clean(float(rets.mean()) * 100),
+        "worst_day_pct": _clean((math.exp(float(rets.min())) - 1) * 100),
+        "best_day_pct": _clean((math.exp(float(rets.max())) - 1) * 100),
+        "max_drawdown_pct": _clean(_max_drawdown(win["Close"])),
+    }
+    if bench_close is not None:
+        # Line up closes on shared dates *before* taking returns, so each return
+        # spans the same interval for both (matters when one trades at weekends).
+        closes = win["Close"].to_frame("a").join(bench_close.rename("b"), how="inner").dropna()
+        joined = _log_returns_frame(closes)
+        if len(joined) >= 2 and joined["b"].var() > 0:
+            out["beta"] = _clean(float(joined["a"].cov(joined["b"]) / joined["b"].var()))
+            out["correlation_to_benchmark"] = _clean(float(joined["a"].corr(joined["b"])))
+    return out
+
+
+def _vol_regime(df, ppy: float) -> dict:
+    """Current volatility measures that don't depend on the requested windows.
+
+    * EWMA volatility (RiskMetrics, lambda 0.94) reacts quickly to recent moves.
+    * The rolling 21-session volatility is ranked against the last 5 years,
+      so 90 means volatility is higher than 90% of that history.
+    """
+    rets = _log_returns(df["Close"])
+    if len(rets) < ROLLING_VOL_SESSIONS + 1:
+        return {"error": "not enough history for volatility regime"}
+    ann = math.sqrt(ppy)
+    ewma_var = (rets ** 2).ewm(alpha=1 - EWMA_LAMBDA, adjust=False).mean()
+    rolling = rets.rolling(ROLLING_VOL_SESSIONS).std().dropna()
+    cutoff = rets.index[-1] - timedelta(days=365 * PERCENTILE_LOOKBACK_YEARS)
+    recent = rolling[rolling.index >= cutoff]
+    current = float(rolling.iloc[-1])
+    pct = float((recent <= current).mean() * 100) if len(recent) else None
+    regime = None
+    if pct is not None:
+        regime = "high" if pct >= 80 else "low" if pct <= 20 else "normal"
+    return {
+        "ewma_volatility_pct": _clean(math.sqrt(float(ewma_var.iloc[-1])) * ann * 100),
+        "rolling_21d_volatility_pct": _clean(current * ann * 100),
+        "rolling_21d_percentile_5y": _clean(pct, 1),
+        "regime": regime,
+        "annualization_periods": _clean(ppy, 0),
+    }
+
+
+def _parse_weights(raw, symbols) -> dict:
+    """Turn weights (a list matching tickers, or a ticker -> weight dict) into normalised weights."""
+    if raw is None:
+        return {s: 1.0 / len(symbols) for s in symbols}
+    if isinstance(raw, dict):
+        w = {str(k).strip().upper(): float(v) for k, v in raw.items()}
+    else:
+        vals = [float(v) for v in raw]
+        if len(vals) != len(symbols):
+            raise ValueError(f"weights has {len(vals)} values but there are {len(symbols)} tickers")
+        w = dict(zip(symbols, vals))
+    unknown = [k for k in w if k not in symbols]
+    if unknown:
+        raise ValueError(f"weights given for tickers not requested: {', '.join(unknown)}")
+    total = sum(w.values())
+    if total == 0:
+        raise ValueError("weights must not sum to zero")
+    return {k: v / total for k, v in w.items()}
+
+
+def _portfolio_stats(frames: dict, window: str, weights: dict, ppy: float) -> dict:
+    """Correlation matrix and portfolio volatility over one window, on aligned dates."""
+    import numpy as np
+    import pandas as pd
+
+    # Keep only dates where every ticker traded, then take returns, so each
+    # return covers the same interval for all tickers.
+    closes = pd.DataFrame({s: _slice_window(df, window)["Close"] for s, df in frames.items()}).dropna()
+    rets = _log_returns_frame(closes)
+    if len(rets) < 2:
+        return {"error": "not enough overlapping trading days across tickers"}
+    syms = list(rets.columns)
+    cov = rets.cov() * ppy
+    w = np.array([weights.get(s, 0.0) for s in syms])
+    w = w / w.sum() if w.sum() else w
+    port_vol = float(np.sqrt(w @ cov.values @ w))
+    stand_alone = np.sqrt(np.diag(cov.values))
+    weighted_avg = float(w @ stand_alone)
+    corr = rets.corr()
+    return {
+        "window": window,
+        "overlapping_days": int(len(rets)),
+        "weights": {s: _clean(float(x)) for s, x in zip(syms, w)},
+        "portfolio_volatility_pct": _clean(port_vol * 100),
+        "weighted_avg_volatility_pct": _clean(weighted_avg * 100),
+        "diversification_ratio": _clean(weighted_avg / port_vol) if port_vol else None,
+        "correlation_matrix": {a: {b: _clean(float(corr.loc[a, b])) for b in syms} for a in syms},
+    }
+
+
+@mcp.tool
+def calculate_volatility_tool(
+    tickers: Annotated[
+        list[str] | str,
+        Field(description=(
+            "One or more Yahoo Finance ticker symbols, as a list or a comma-separated "
+            "string. Max 25. Examples: 'AAPL', ['AAPL', 'MSFT'], '^GSPC' (S&P 500 index), "
+            "'BTC-USD' (crypto), 'VOD.L' (London), 'EURUSD=X' (FX)."
+        )),
+    ],
+    periods: Annotated[
+        list[str] | str | None,
+        Field(description=(
+            "Lookback windows to measure volatility over, as a list or a comma-separated "
+            "string, e.g. ['30d', '1y'] or '90d'. Valid: '5d' (last 5 sessions), '30d', "
+            "'60d', '90d', '1y' (calendar days), 'max' (all history). '1d' has too few "
+            "returns to measure. Default: 30d, 90d, 1y."
+        )),
+    ] = None,
+    benchmark: Annotated[
+        str | None,
+        Field(description=(
+            "Ticker to measure beta and correlation against. Default '^GSPC' (S&P 500). "
+            "Use e.g. '^FTSE' for UK stocks, or an empty string to skip."
+        )),
+    ] = "^GSPC",
+    weights: Annotated[
+        list[float] | dict[str, float] | None,
+        Field(description=(
+            "Portfolio weights for 2+ tickers: a list in the same order as tickers, or a "
+            "{ticker: weight} map. They are rescaled to sum to 1. Omit for equal weights."
+        )),
+    ] = None,
+    adjusted: Annotated[
+        bool,
+        Field(description=(
+            "True: prices are adjusted for splits and dividends (best for returns). "
+            "False: raw traded prices."
+        )),
+    ] = True,
+) -> str:
+    """Calculate historical volatility and risk for one or more stocks, ETFs, indices, FX or crypto.
+
+    Use this to compare how risky tickers are, check whether volatility is
+    unusually high or low right now, or measure a portfolio's volatility and
+    diversification. Pass all tickers in one call (max 25).
+
+    Returns a JSON string. Each entry in ``results`` is keyed by ticker and holds:
+      - windows: for each period, annualised volatility % (from daily log returns),
+        daily volatility %, downside volatility % (falls only), Parkinson volatility %
+        (from daily high/low ranges), best/worst day %, max drawdown %, and beta and
+        correlation to the benchmark
+      - current: EWMA volatility %, rolling 21-session volatility %, its percentile
+        against the last 5 years, and a regime label (low / normal / high)
+    With 2+ valid tickers, ``portfolio`` gives the correlation matrix and the
+    portfolio's volatility over the longest requested window, with weighted
+    average volatility and the diversification ratio (above 1 means diversification
+    lowers risk).
+
+    Volatility is annualised with the asset's own sessions per year (about 252 for
+    stocks, 365 for crypto). Data is free, unofficial Yahoo Finance data. An unknown
+    ticker gets {"error": ...} in its own entry and the others still return.
+    """
+    try:
+        if not check_yfinance_requirements():
+            return json.dumps({"error": "yfinance/pandas not installed. Run: pip install yfinance pandas"})
+        symbols = _parse_tickers(tickers)
+        if not symbols:
+            return json.dumps({"error": "At least one ticker symbol is required (e.g. 'AAPL' or ['AAPL','MSFT'])"})
+        if len(symbols) > MAX_TICKERS:
+            return json.dumps({"error": f"Too many tickers ({len(symbols)}); maximum is {MAX_TICKERS}"})
+        try:
+            windows = _parse_windows(periods) if periods not in (None, "", []) else list(DEFAULT_VOL_WINDOWS)
+            w_map = _parse_weights(weights, symbols)
+        except (ValueError, TypeError) as e:
+            return json.dumps({"error": str(e)})
+
+        # Benchmark returns, fetched once and shared by every ticker.
+        bench = (benchmark or "").strip().upper() or None
+        bench_close, bench_note = None, None
+        if bench:
+            try:
+                bdf = _fetch_history(bench, bool(adjusted))
+                if bdf is None or bdf.empty:
+                    bench_note = f"benchmark {bench} returned no data; beta skipped"
+                else:
+                    bdf = bdf.dropna(subset=["Close"]).sort_index()
+                    bdf.index = _to_dates(bdf.index)
+                    bdf = bdf[~bdf.index.duplicated(keep="last")]
+                    bench_close = bdf["Close"]
+            except Exception as e:
+                bench_note = f"benchmark {bench} failed: {e}; beta skipped"
+
+        results, frames, ppys = {}, {}, {}
+        for sym in symbols:
+            try:
+                df = _fetch_history(sym, bool(adjusted))
+            except Exception as e:
+                results[sym] = {"error": f"failed to fetch history: {e}"}
+                continue
+            if df is None or df.empty:
+                results[sym] = {"error": "no price data found (invalid or delisted ticker?)"}
+                continue
+            df = df.dropna(subset=["Close"]).sort_index()
+            # Compare dates, not exchange timestamps, so tickers on different
+            # exchanges and time zones line up with each other and the benchmark.
+            df.index = _to_dates(df.index)
+            df = df[~df.index.duplicated(keep="last")]
+            if len(df) < 3:
+                results[sym] = {"error": "not enough price history"}
+                continue
+            frames[sym] = df
+            ppys[sym] = _periods_per_year(df)
+            entry = {"last_date": _date(df.index[-1]), "windows": {}}
+            for w in windows:
+                try:
+                    entry["windows"][w] = _vol_window_stats(_slice_window(df, w), ppys[sym], bench_close)
+                except Exception as e:
+                    entry["windows"][w] = {"error": str(e)}
+            try:
+                entry["current"] = _vol_regime(df, ppys[sym])
+            except Exception as e:
+                entry["current"] = {"error": str(e)}
+            results[sym] = entry
+
+        payload = {
+            "source": "Yahoo Finance via yfinance (free, delayed/unofficial data)",
+            "prices": "split/dividend adjusted" if adjusted else "raw (unadjusted)",
+            "method": "standard deviation of daily log returns, annualised by sqrt(sessions per year)",
+            "benchmark": bench if bench_close is not None else None,
+            "periods": windows,
+            "results": results,
+        }
+        if bench_note:
+            payload["benchmark_note"] = bench_note
+
+        if len(frames) >= 2:
+            # Longest requested window gives the most stable correlations.
+            order = ["5d", "1d", "30d", "60d", "90d", "1y", "max"]
+            longest = max(windows, key=order.index)
+            valid_w = {s: w_map.get(s, 0.0) for s in frames}
+            if sum(valid_w.values()) == 0:
+                payload["portfolio"] = {"error": "all weighted tickers failed to load"}
+            else:
+                total = sum(valid_w.values())
+                valid_w = {s: v / total for s, v in valid_w.items()}
+                ppy = min(ppys[s] for s in frames)  # shared calendar: fewest sessions
+                try:
+                    payload["portfolio"] = _portfolio_stats(frames, longest, valid_w, ppy)
+                    if weights is None:
+                        payload["portfolio"]["weighting"] = "equal (no weights given)"
+                except Exception as e:
+                    payload["portfolio"] = {"error": str(e)}
+
+        errors = [s for s, r in results.items() if "error" in r]
+        if errors and len(errors) == len(symbols):
+            payload["error"] = f"No data retrieved for: {', '.join(errors)}"
+        return json.dumps(payload, default=str)
+    except Exception as e:
+        logger.exception("calculate_volatility tool failed")
+        return json.dumps({"error": f"Unexpected error: {e}"})
+
+
 if __name__ == "__main__":
-    # Default transport is stdio, which is what MCP clients launching this script expect.
-    mcp.run()
+    # Serve over streamable HTTP on port 8000 (endpoint http://localhost:8000/mcp).
+    # Use mcp.run() instead for stdio, if the client launches this script itself.
+    mcp.run(transport="http", port=8000)

@@ -1,3 +1,5 @@
 yfinance>=0.2.40
 pandas>=2.0
 numpy
+fastmcp>=2.10   # only for the MCP server, tools/mcp_stock_tool.py
+pytest          # tests
