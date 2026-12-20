@@ -430,9 +430,10 @@ def yfinance_stock_tool(
         )),
     ],
     periods: Annotated[
-        list[str] | None,
+        list[str] | str | None,
         Field(description=(
-            "Lookback windows to summarise, any of: '1d' (last session), '5d' (last 5 "
+            "Lookback windows to summarise, as a list or a comma-separated string, e.g. "
+            "['5d', '1y'] or '5d' or '5d,1y'. Valid: '1d' (last session), '5d' (last 5 "
             "sessions), '30d', '60d', '90d', '1y' (calendar days), 'max' (all history). "
             "Omit to get all of them."
         )),
