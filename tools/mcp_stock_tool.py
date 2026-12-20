@@ -1,37 +1,46 @@
-from fastmcp import FastMCP
+"""MCP server: Yahoo Finance stock prices, performance and technical indicators.
 
-mcp = FastMCP("stock_price")
+Exposes one MCP tool, ``yfinance_stock_tool``, through FastMCP. It uses the free
+Yahoo Finance data behind the ``yfinance`` library, so it needs no API key.
+Yahoo's data is unofficial and may be delayed by around 15 minutes.
 
-"""Yahoo Finance Stock Tool -- prices, performance and indicators for one or more tickers.
+For each ticker the tool downloads the full daily price history once and works out:
 
-Uses the free Yahoo Finance data exposed by the ``yfinance`` Python library.
-No API key is required.
+* ``latest``       -- the most recent trading session: OHLCV and change vs the previous close
+* ``windows``      -- performance stats for 1d / 5d / 30d / 60d / 90d / 1y / max
+* ``indicators``   -- technical indicators as of the latest session
+                      (SMA, EMA, MACD, RSI, Bollinger Bands, ATR, 52-week and all-time range)
+* ``fundamentals`` -- optional company and valuation data (market cap, P/E, dividend yield, ...)
+* ``rows``         -- optional raw daily OHLCV rows for each requested window
 
-For every ticker the tool fetches the full daily price history once and derives:
+Run it as a stdio MCP server with::
 
-* ``latest``      -- most recent session (OHLCV, change vs previous close)
-* ``windows``     -- performance stats for 1d / 5d / 30d / 60d / 90d / 1y / max
-* ``indicators``  -- technical indicators computed on the latest data
-                     (SMA, EMA, MACD, RSI, Bollinger Bands, ATR, 52-week range)
-* ``fundamentals``-- optional company / valuation info (market cap, P/E, ...)
-* ``rows``        -- optional raw daily OHLCV rows for each requested window
+    python mcp_stock_tool.py
 """
 
 import json
 import logging
 import math
 from datetime import timedelta
+from typing import Annotated
+
+from fastmcp import FastMCP
+from pydantic import Field
+
+mcp = FastMCP("stock_price")
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "yfinance_stock"
-MAX_TICKERS = 25
-DEFAULT_MAX_ROWS = 100
-HARD_MAX_ROWS = 5000
+MAX_TICKERS = 25         # most tickers one call accepts, to keep calls fast and responses small
+DEFAULT_MAX_ROWS = 100   # daily rows returned per window when include_rows is true
+HARD_MAX_ROWS = 5000     # upper limit on max_rows, whatever the caller asks for
 
-# Window definitions.
-#   "sessions" windows count trading sessions (like Yahoo's 1D / 5D charts).
-#   "days" windows count calendar days back from the latest session.
+# Lookback windows: key -> (how to count, how many).
+#   "sessions": count trading sessions, like Yahoo's 1D / 5D charts. A calendar
+#               day would be empty on weekends and holidays.
+#   "days":     count calendar days back from the latest session's date.
+#   "all":      the entire available history.
 WINDOWS = {
     "1d": ("sessions", 1),
     "5d": ("sessions", 5),
@@ -43,6 +52,8 @@ WINDOWS = {
 }
 ALL_WINDOWS = list(WINDOWS.keys())
 
+# Keys copied from yfinance's ``Ticker.info`` when include_fundamentals is true.
+# Fields Yahoo doesn't report for a ticker (for example P/E for an ETF) are left out.
 FUNDAMENTAL_FIELDS = [
     "shortName", "longName", "quoteType", "exchange", "currency", "sector", "industry",
     "marketCap", "enterpriseValue", "trailingPE", "forwardPE", "pegRatio",
@@ -71,7 +82,12 @@ def check_yfinance_requirements() -> bool:
 # --- Helpers ---
 
 def _clean(value, ndigits: int = 4):
-    """Convert numpy/pandas scalars to JSON-safe Python values (NaN/inf -> None)."""
+    """Convert a numpy/pandas scalar to a JSON-safe Python value.
+
+    NaN and infinity become None, floats are rounded to ``ndigits`` places
+    (``ndigits=0`` returns an int, which suits volumes), and dates and
+    timestamps become ISO strings.
+    """
     if value is None:
         return None
     try:
@@ -93,10 +109,16 @@ def _clean(value, ndigits: int = 4):
 
 
 def _date(ts) -> str:
+    """Format a timestamp as 'YYYY-MM-DD', dropping the time and timezone."""
     return ts.date().isoformat() if hasattr(ts, "date") else str(ts)
 
 
 def _parse_tickers(raw) -> list:
+    """Normalise ticker input into a de-duplicated list of upper-case symbols.
+
+    Accepts a single string ("AAPL"), a delimited string ("AAPL, MSFT;GOOG")
+    or a list, whose items may themselves be delimited. Order is preserved.
+    """
     if raw is None:
         return []
     if isinstance(raw, str):
@@ -117,10 +139,17 @@ def _parse_tickers(raw) -> list:
 
 
 def _parse_windows(raw) -> list:
+    """Normalise requested periods into keys of ``WINDOWS``.
+
+    Empty input means every window. Common spellings ("1yr", "3mo", "all", ...)
+    are mapped to the canonical keys. Raises ValueError on an unknown period;
+    the handler turns that into a JSON error.
+    """
     if raw in (None, "", []):
         return list(ALL_WINDOWS)
     if isinstance(raw, str):
         raw = raw.split(",")
+    # Spellings a model is likely to use -> canonical window key.
     aliases = {"1yr": "1y", "1year": "1y", "365d": "1y", "all": "max", "1mo": "30d",
                "3mo": "90d", "1m": "30d", "3m": "90d", "2mo": "60d"}
     out = []
@@ -135,6 +164,11 @@ def _parse_windows(raw) -> list:
 
 
 def _slice_window(df, window: str):
+    """Return the rows of ``df`` covering ``window``, including a base row.
+
+    The first row is the close the window's change is measured from, so a
+    5-session window returns 6 rows. ``df`` must be sorted oldest first.
+    """
     kind, n = WINDOWS[window]
     if kind == "all":
         return df
@@ -149,12 +183,20 @@ def _slice_window(df, window: str):
 
 
 def _max_drawdown(close) -> float:
+    """Largest peak-to-trough fall in ``close``, as a negative percentage (e.g. -35.2)."""
     running_max = close.cummax()
     dd = close / running_max - 1.0
     return float(dd.min()) * 100.0
 
 
 def _window_stats(win, window: str) -> dict:
+    """Performance statistics for one window slice from ``_slice_window``.
+
+    Change is measured from the base (first) row's close. High, low, averages
+    and volume use only the sessions after the base row. Volatility is the
+    annualised standard deviation of daily returns (x sqrt(252)). The ``max``
+    window also gets ``cagr_pct`` (compound annual growth) and ``years``.
+    """
     close = win["Close"]
     if len(close) == 0:
         return {"error": "no data in window"}
@@ -193,6 +235,7 @@ def _window_stats(win, window: str) -> dict:
 
 
 def _rsi(close, period: int = 14):
+    """Wilder's Relative Strength Index (0-100) using Wilder's smoothing (alpha = 1/period)."""
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
@@ -201,25 +244,37 @@ def _rsi(close, period: int = 14):
 
 
 def _indicators(df) -> dict:
+    """Technical indicators as of the latest session, computed over the full history.
+
+    An indicator that needs more history than exists (e.g. SMA 200 for a
+    recent listing) comes back as None.
+    """
     close, high, low = df["Close"], df["High"], df["Low"]
     last = float(close.iloc[-1])
 
     def last_of(series):
+        """Latest value of an indicator series, JSON-cleaned."""
         return _clean(series.iloc[-1]) if len(series) else None
 
+    # Trend: simple and exponential moving averages.
     sma = {n: close.rolling(n).mean() for n in (20, 50, 200)}
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
+    # Momentum: MACD (12/26 EMA difference) and its 9-period signal line.
     macd = ema12 - ema26
     signal = macd.ewm(span=9, adjust=False).mean()
+    # Volatility bands: Bollinger Bands are the 20-day SMA +/- 2 standard deviations.
     bb_mid = sma[20]
     bb_std = close.rolling(20).std()
+    # Average True Range: true range is the largest of high-low, |high-prev close|
+    # and |low-prev close|, smoothed over 14 sessions.
     prev_close = close.shift(1)
     tr = (high - low).to_frame("hl")
     tr["hc"] = (high - prev_close).abs()
     tr["lc"] = (low - prev_close).abs()
     atr = tr.max(axis=1).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
 
+    # Ranges: intraday highs and lows over the last 365 days and over all history.
     one_year = df[df.index >= df.index[-1] - timedelta(days=365)]
     hi52, lo52 = float(one_year["High"].max()), float(one_year["Low"].min())
     ath, atl = float(high.max()), float(low.min())
@@ -247,6 +302,7 @@ def _indicators(df) -> dict:
         "all_time_low": _clean(atl),
         "all_time_low_date": _date(low.idxmin()),
     }
+    # Derived signals, so the caller doesn't have to interpret raw numbers.
     for n in (20, 50, 200):
         v = out[f"sma_{n}"]
         out[f"price_vs_sma_{n}_pct"] = _clean((last / v - 1) * 100) if v else None
@@ -259,6 +315,7 @@ def _indicators(df) -> dict:
 
 
 def _latest(df) -> dict:
+    """Latest session's OHLCV plus its change from the previous session's close."""
     row = df.iloc[-1]
     out = {
         "date": _date(df.index[-1]),
@@ -277,6 +334,7 @@ def _latest(df) -> dict:
 
 
 def _rows(win, max_rows: int) -> list:
+    """The most recent ``max_rows`` daily OHLCV rows of a window, oldest first."""
     tail = win.iloc[-max_rows:]
     return [
         {
@@ -292,18 +350,29 @@ def _rows(win, max_rows: int) -> list:
 
 
 def _fetch_history(ticker: str, adjusted: bool):
-    """Fetch full daily history for a ticker. Separated for easy mocking in tests."""
+    """Download the full daily OHLCV history for ``ticker`` from Yahoo.
+
+    With ``adjusted`` true, prices are back-adjusted for splits and dividends.
+    Kept separate so tests can replace it without network access.
+    """
     import yfinance as yf
     return yf.Ticker(ticker).history(period="max", interval="1d", auto_adjust=adjusted, actions=False)
 
 
 def _fetch_info(ticker: str) -> dict:
+    """Download Yahoo's company and valuation info dict for ``ticker``. This is a slow call."""
     import yfinance as yf
     return yf.Ticker(ticker).info or {}
 
 
 def _analyze_ticker(ticker, windows, include_indicators, include_fundamentals,
                     include_rows, max_rows, adjusted) -> dict:
+    """Build the full result dict for one ticker.
+
+    Never raises. A failure to fetch returns ``{"error": ...}`` for the whole
+    ticker. A failure inside one section (a window, indicators, fundamentals)
+    sets an error on that section only, so the rest of the data still comes back.
+    """
     try:
         df = _fetch_history(ticker, adjusted)
     except Exception as e:  # network / Yahoo errors
@@ -346,12 +415,83 @@ def _analyze_ticker(ticker, windows, include_indicators, include_fundamentals,
     return result
 
 
-# --- Handler ---
+# --- MCP tool ---
+# The docstring and the Field descriptions below are what MCP clients show the
+# model, so they describe when to use the tool and what each option does.
+
 @mcp.tool
-def yfinance_stock_tool(tickers, periods=None, include_indicators: bool = True,
-                        include_fundamentals: bool = False, include_rows: bool = False,
-                        max_rows: int = DEFAULT_MAX_ROWS, adjusted: bool = True) -> str:
-    """Retrieve prices and indicators for one or more tickers. Returns a JSON string."""
+def yfinance_stock_tool(
+    tickers: Annotated[
+        list[str] | str,
+        Field(description=(
+            "One or more Yahoo Finance ticker symbols, as a list or a comma-separated "
+            "string. Max 25. Examples: 'AAPL', ['AAPL', 'MSFT'], '^GSPC' (S&P 500 index), "
+            "'BTC-USD' (crypto), 'VOD.L' (London), 'EURUSD=X' (FX)."
+        )),
+    ],
+    periods: Annotated[
+        list[str] | None,
+        Field(description=(
+            "Lookback windows to summarise, any of: '1d' (last session), '5d' (last 5 "
+            "sessions), '30d', '60d', '90d', '1y' (calendar days), 'max' (all history). "
+            "Omit to get all of them."
+        )),
+    ] = None,
+    include_indicators: Annotated[
+        bool,
+        Field(description=(
+            "Include technical indicators: SMA 20/50/200, EMA 12/26, MACD, RSI 14, "
+            "Bollinger Bands, ATR 14, 52-week and all-time high/low."
+        )),
+    ] = True,
+    include_fundamentals: Annotated[
+        bool,
+        Field(description=(
+            "Include company and valuation data: name, sector, market cap, P/E, EPS, "
+            "dividend yield, beta, margins, analyst target. Adds a slower call per ticker."
+        )),
+    ] = False,
+    include_rows: Annotated[
+        bool,
+        Field(description=(
+            "Include raw daily OHLCV rows for each requested window. Only use this when "
+            "individual daily prices are needed, because it makes the response much larger."
+        )),
+    ] = False,
+    max_rows: Annotated[
+        int,
+        Field(description=(
+            f"Most recent daily rows to return per window when include_rows is true "
+            f"(1-{HARD_MAX_ROWS})."
+        )),
+    ] = DEFAULT_MAX_ROWS,
+    adjusted: Annotated[
+        bool,
+        Field(description=(
+            "True: prices are adjusted for splits and dividends (best for returns). "
+            "False: raw traded prices."
+        )),
+    ] = True,
+) -> str:
+    """Get stock, ETF, index, FX or crypto prices and indicators from Yahoo Finance.
+
+    Use this for current prices, recent or long-term performance, comparing
+    several tickers, or technical analysis. One call handles up to 25 tickers,
+    so pass them together rather than calling once per ticker.
+
+    Returns a JSON string. Each entry in ``results`` is keyed by ticker and holds:
+      - latest: last session's open/high/low/close/volume and change % vs the previous close
+      - windows: for each period, start and end close, change %, high and low (with dates),
+        average close and volume, annualised volatility %, max drawdown %, up/down sessions.
+        'max' also has cagr_pct (compound annual growth).
+      - indicators: moving averages, MACD, RSI with an overbought/oversold label,
+        Bollinger Bands, ATR, 52-week and all-time range, price vs SMA %, SMA 50/200 trend
+      - fundamentals and rows, only when requested
+
+    Data is free, unofficial and may be delayed by around 15 minutes. An unknown
+    ticker gets {"error": ...} in its own entry, and the other tickers still
+    return. The top-level "error" key is set only when every ticker fails.
+    """
     try:
         if not check_yfinance_requirements():
             return json.dumps({"error": "yfinance/pandas not installed. Run: pip install yfinance pandas"})
@@ -391,10 +531,11 @@ def yfinance_stock_tool(tickers, periods=None, include_indicators: bool = True,
             payload["error"] = f"No data retrieved for: {', '.join(errors)}"
         return json.dumps(payload, default=str)
     except Exception as e:
+        # Last-resort guard: MCP clients get a JSON error rather than a crashed call.
         logger.exception("yfinance_stock tool failed")
         return json.dumps({"error": f"Unexpected error: {e}"})
 
 
-
 if __name__ == "__main__":
-	mcp.run()
+    # Default transport is stdio, which is what MCP clients launching this script expect.
+    mcp.run()
