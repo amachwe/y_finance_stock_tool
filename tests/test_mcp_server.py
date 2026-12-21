@@ -80,14 +80,22 @@ def call(tool: str, **args) -> dict:
 
 # --- Server and schema ---
 
-def test_server_lists_both_tools_with_described_params():
+def test_server_lists_tools_with_described_params():
     tools = {t.name: t for t in asyncio.run(m.mcp.list_tools())}
-    assert set(tools) == {"yfinance_stock_tool", "calculate_volatility_tool"}
-    for t in tools.values():
+    # DataFrame helpers (yfinance_stock_dataframes, build_daily) must not be MCP tools:
+    # MCP carries JSON, so every call to them would fail.
+    assert set(tools) == {"yfinance_stock_tool", "calculate_volatility_tool", "compare_return_means"}
+    required = {
+        "yfinance_stock_tool": ["tickers"],
+        "calculate_volatility_tool": ["tickers"],
+        "compare_return_means": ["symbol", "period1", "period2"],
+    }
+    for name, t in tools.items():
         assert t.description and len(t.description) > 100
         props = t.parameters["properties"]
         assert all(p.get("description") for p in props.values()), "every parameter needs a description"
-        assert t.parameters["required"] == ["tickers"]
+        assert all(p.get("type") or p.get("anyOf") for p in props.values()), "every parameter needs a type"
+        assert t.parameters["required"] == required[name]
 
 
 @pytest.mark.parametrize("tool", ["yfinance_stock_tool", "calculate_volatility_tool"])

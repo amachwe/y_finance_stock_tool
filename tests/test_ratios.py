@@ -82,21 +82,6 @@ def test_build_daily_values_and_dates():
     assert d.tzinfo is None
 
 
-# --- find_week_data ---
-
-def test_find_week_data():
-    week = [
-        {"high": 10, "low": 5, "open": 6, "close": 9, "volume": 100},
-        {"high": 12, "low": 4, "open": 7, "close": 8, "volume": 200},
-    ]
-    w = ratios.find_week_data(week)
-    assert w["hw_max"] == 12 and w["hw_min"] == 10
-    assert w["lw_max"] == 5 and w["lw_min"] == 4
-    assert w["ow_max"] == 7 and w["ow_min"] == 6
-    assert w["cw_max"] == 9 and w["cw_min"] == 8
-    assert w["vw_max"] == 200 and w["vw_min"] == 100
-
-
 # --- _validate_period / _block_size ---
 
 def test_validate_period_positive_and_negative():

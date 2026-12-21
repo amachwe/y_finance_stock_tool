@@ -1,5 +1,7 @@
+import os
 import sys
-sys.path.insert(0,"../tools")
+# Find tools/ next to this folder, wherever the script is run from.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import math
 import numpy as np
 import pandas as pd
@@ -13,34 +15,6 @@ OVERNIGHT_RETURN = "overnight_return"
 INTRADAY_RETURN = "intraday_return"
 VOL_20W_BREAKOUT = "vol_20w_breakout"
 DATE = "date"
-
-def find_week_data(week:list)->dict:
-    hw = []
-    lw = []
-    ow = []
-    cw = []
-    vw = []
-    for d in week:
-        hw.append(d["high"])
-        lw.append(d["low"])
-        ow.append(d["open"])
-        cw.append(d["close"])
-        vw.append(d["volume"])
-
-    
-    return {
-        "hw_max":max(hw),
-        "hw_min": min(hw),
-        "lw_max":max(lw),
-        "lw_min": min(lw),
-        "ow_max":max(ow),
-        "ow_min": min(ow),
-        "cw_max": max(cw),
-        "cw_min": min(cw),
-        "vw_max": max(vw),
-        "vw_min": min(vw)
-
-    }
 
 
 
@@ -129,7 +103,7 @@ def _block_size(block_size, n):
         block_size = int(round(n ** (1.0 / 3.0)))
     return max(1, min(int(block_size), n))
 
-@mcp.tool
+
 def compare_return_means(symbol, period1, period2, *, log=False, maxlags=None,
                          alpha=0.05, bootstrap_reps=1000, block_size=None, seed=None):
     """Compare the mean total return of two non-overlapping windows of ``symbol``.
