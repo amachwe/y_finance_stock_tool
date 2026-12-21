@@ -484,34 +484,3 @@ YFINANCE_STOCK_SCHEMA = {
         "required": ["tickers"],
     },
 }
-
-
-# --- Registration ---
-
-def _handle_yfinance_stock(args: dict, **kw) -> str:
-    args = args or {}
-    return yfinance_stock_tool(
-        tickers=args.get("tickers", args.get("ticker")),
-        periods=args.get("periods"),
-        include_indicators=args.get("include_indicators", True),
-        include_fundamentals=args.get("include_fundamentals", False),
-        include_rows=args.get("include_rows", False),
-        max_rows=args.get("max_rows", DEFAULT_MAX_ROWS),
-        adjusted=args.get("adjusted", True),
-    )
-
-
-try:
-    from tools.registry import registry
-except ImportError:  # running standalone (outside the Hermes repo)
-    registry = None
-
-if registry is not None:
-    registry.register(
-        name=TOOL_NAME,
-        toolset="finance",
-        schema=YFINANCE_STOCK_SCHEMA,
-        handler=_handle_yfinance_stock,
-        check_fn=check_yfinance_requirements,
-        requires_env=[],
-    )
