@@ -1,5 +1,7 @@
 yfinance>=0.2.40
 pandas>=2.0
 numpy
+statsmodels>=0.14.0   # analysis: Newey-West HAC regression (analysis/ratios.py)
+arch>=6.0             # analysis: block bootstrap (analysis/ratios.py)
 fastmcp>=2.10   # only for the MCP server, tools/mcp_stock_tool.py
 pytest          # tests

@@ -391,6 +391,44 @@ def yfinance_stock_tool(tickers, periods=None, include_indicators: bool = True,
         return json.dumps({"error": f"Unexpected error: {e}"})
 
 
+# --- Pandas data accessor ---
+
+def yfinance_stock_dataframes(symbols, periods=None, adjusted: bool = True) -> dict:
+    """Return raw daily OHLCV data as pandas DataFrames for a list of symbols and periods.
+
+    Companion to ``yfinance_stock_tool`` for downstream analysis: instead of a JSON
+    string it returns native pandas objects. The result is keyed by ticker symbol,
+    then by period, so ``data["AAPL"]["30d"]`` is a DataFrame with a DatetimeIndex and
+    Open/High/Low/Close/Volume columns sliced to that window. ``periods`` accepts the
+    same values as the tool (1d/5d/30d/60d/90d/1y/max and aliases); None means all.
+
+    Raises ValueError for empty/invalid input and RuntimeError if yfinance/pandas are
+    unavailable or a ticker's history cannot be fetched.
+    """
+    if not check_yfinance_requirements():
+        raise RuntimeError("yfinance/pandas not installed. Run: pip install yfinance pandas")
+    parsed = _parse_tickers(symbols)
+    if not parsed:
+        raise ValueError("At least one ticker symbol is required (e.g. 'AAPL' or ['AAPL','MSFT'])")
+    if len(parsed) > MAX_TICKERS:
+        raise ValueError(f"Too many tickers ({len(parsed)}); maximum is {MAX_TICKERS}")
+    windows = _parse_windows(periods)
+
+    data = {}
+    for sym in parsed:
+        try:
+            df = _fetch_history(sym, bool(adjusted))
+        except Exception as e:  # network / Yahoo errors
+            raise RuntimeError(f"failed to fetch history for {sym}: {e}") from e
+        if df is None or df.empty:
+            raise RuntimeError(f"no price data found for {sym} (invalid or delisted ticker?)")
+        df = df.dropna(subset=["Close"]).sort_index()
+        if df.empty:
+            raise RuntimeError(f"no valid closing prices found for {sym}")
+        data[sym] = {w: _slice_window(df, w) for w in windows}
+    return data
+
+
 # --- Schema ---
 
 YFINANCE_STOCK_SCHEMA = {
